@@ -53,21 +53,21 @@ class AJPDataset(Dataset):
         return img, y
 
 
-def make_loaders(csv_file, img_dir, batch_size, train_ratio=0.8, valid_ratio=0.1, num_workers=4):
+def make_loaders(csv_file, img_dir, batch_size, img_sz, train_ratio=0.8, valid_ratio=0.1, num_workers=4):
     train_tf = A.Compose([
-        A.LongestMaxSize(max_size=224),   # 2592 is max dim in AJPDataset
+        A.LongestMaxSize(max_size=img_sz),   # 2592 is max dim in AJPDataset
         A.HorizontalFlip(p=0.5),
         A.VerticalFlip(p=0.5),
         A.RandomRotate90(p=0.5),
         A.ShiftScaleRotate(shift_limit=0.05, scale_limit=0.1, rotate_limit=45, p=0.5),
-        A.PadIfNeeded(224, 224),
+        A.PadIfNeeded(img_sz, img_sz),
         A.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD),
         ToTensorV2()
     ])
 
     eval_tf = A.Compose([
-        A.LongestMaxSize(224),
-        A.PadIfNeeded(224, 224),
+        A.LongestMaxSize(img_sz),
+        A.PadIfNeeded(img_sz, img_sz),
         A.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD),
         ToTensorV2()
     ])
@@ -148,101 +148,19 @@ def multilabel_f1(logits: torch.Tensor,
 
     return f1_per_class.cpu(), macro_f1, micro_f1
 
-
-def main():
-    # --- Device ---
-    print("CUDA available:", torch.cuda.is_available())
-    if torch.cuda.is_available():
-        print("GPU:", torch.cuda.get_device_name(0))
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
-    # --- Hyperparameters ---
-    features = 1
-    img_dir = "image_sets\Images2"
-    csv_file = "datasets\Images_Smoothness.csv"
-    num_epochs = 100
-    batch_size = 32
-    learning_rate = 1e-3
-    weight_decay = 0.05
-    momentum = 0.9
-
-    # --- Loaders ---
-    train_loader, valid_loader, test_loader = make_loaders(
-        csv_file, img_dir, batch_size, train_ratio=0.8, valid_ratio=0.1, num_workers=4
-    )
-
-    # --- Data-only timing probe (no model) ---
-    print("Running DataLoader speed test...")
-    torch.cuda.synchronize() if device.type == "cuda" else None
-    t0 = time.perf_counter()
-    for _i, (x, y) in enumerate(train_loader):
-        pass
-    torch.cuda.synchronize() if device.type == "cuda" else None
-    elapsed = time.perf_counter() - t0
-    print(f"Data-only epoch: {elapsed:.2f} s for {len(train_loader)} steps "
-          f"(~{elapsed/len(train_loader):.3f} s/batch)")
-
-###### --- Model ---------------------------------------------------------------------------------------------------------------------
-    model = rn.resnet34(num_classes=features).to(device, memory_format=torch.channels_last)
-
-    # Load ImageNet weights, ignoring head mismatch
-    tv_model = models.resnet34(weights=models.ResNet34_Weights.DEFAULT)
-
-    # filter out the fc layer (classifier head) from the state_dict
-    tv_sd = tv_model.state_dict()
-    compatible = {k: v for k, v in tv_sd.items() if not k.startswith("fc.")}
-
-###### -------------------------------------------------------------------------------------------------------------------------------
-    # load only matching weights
-    missing, unexpected = model.load_state_dict(compatible, strict=False)
-    print("Missing:", missing)        # should be ['fc.weight', 'fc.bias']
-    print("Unexpected:", unexpected)  # usually []
+def train_model(model, num_epochs, train_loader, valid_loader,
+                criterion, optimizer, scheduler, weight_decay, 
+                learning_rate, momentum, device, scaler=None):
     
-    # torch.backends.cudnn.benchmark = True
-    # initial_weights = models.ResNet50_Weights.DEFAULT
-    # model = models.resnet50(weights=initial_weights)
-    # model.fc = nn.Linear(2048, features)
-    # model = model.to(device, memory_format=torch.channels_last)
-
-    # 1) Freeze / unfreeze params
-    for p in model.parameters():
-        p.requires_grad = False
-
-    for p in model.layer3.parameters():
-        p.requires_grad = True
-    for p in model.layer4.parameters():
-        p.requires_grad = True
-    for p in model.fc.parameters():
-        p.requires_grad = True
-
-    # 2) Put the model in training mode for fine-tuning
-    model.train()
-
-    # 3) BN mode control:
-    #    - Freeze BN in frozen parts so running stats don't drift
-    #    - Enable BN updates only in the unfrozen stages
-    for m in model.modules():
-        if isinstance(m, nn.BatchNorm2d):
-            m.eval()  # default: freeze all BN
-
-    for m in model.layer3.modules():
-        if isinstance(m, nn.BatchNorm2d):
-            m.train()  # let layer3 BN update
-
-    for m in model.layer4.modules():
-        if isinstance(m, nn.BatchNorm2d):
-            m.train()  # let layer4 BN update
+    epochs, train_accuracies, train_losses, valid_losses = [], [], [], []
 
     # --- AMP scaler ---
     scaler = torch.amp.GradScaler("cuda") if device.type == "cuda" else None
-# --- Loss/optim/scheduler ---
+    # --- Loss/optim/scheduler ---
     criterion = nn.BCEWithLogitsLoss()
     optimizer = torch.optim.SGD(model.parameters(), lr=learning_rate,
                                 weight_decay=weight_decay, momentum=momentum)
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode="min", factor=0.1, patience=8)
-
-#---Train ---    
-    epochs, train_accuracies, train_losses, valid_losses = [], [], [], []
 
     for epoch in range(num_epochs):
         model.train()
@@ -333,11 +251,17 @@ def main():
         valid_losses.append(val_loss)
         train_accuracies.append(train_acc)
 
-    torch.save(model.state_dict(), "results\model_weights.pth")
+    return train_accuracies, train_losses, valid_losses, epochs
 
-    # --- Test ---
+def test_model(model, test_loader, device):
     model.eval()
+    
+    # Initialization
     correct = total = 0
+    all_logits = []
+    all_labels = []
+
+    # Testing loop
     with torch.no_grad():
         for images, labels in test_loader:
             if device.type == "cuda":
@@ -348,6 +272,7 @@ def main():
             else:
                 images, labels = images.to(device), labels.to(device)
                 outputs = model(images)
+            # Calculate accuracy for this batch
             preds = (torch.sigmoid(outputs) > 0.5).float()
             correct += (preds == labels).sum().item()
             total += labels.numel()
@@ -355,6 +280,7 @@ def main():
             all_logits.append(outputs.cpu())
             all_labels.append(labels.cpu())
 
+    # Compute F1 scores
     logits_full = torch.cat(all_logits, dim=0)
     labels_full = torch.cat(all_labels, dim=0)
     per_class_f1, macro_f1, micro_f1 = multilabel_f1(logits_full, labels_full)
@@ -362,12 +288,112 @@ def main():
     print(f"Test Accuracy: {100.0 * correct / total:.2f}%")
     print(f"Test Macro-F1: {macro_f1:.4f}  Micro-F1: {micro_f1:.4f}")
 
+    return per_class_f1, macro_f1, micro_f1
+
+def main():
+    # --- Device ---
+    print("CUDA available:", torch.cuda.is_available())
+    if torch.cuda.is_available():
+        print("GPU:", torch.cuda.get_device_name(0))
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    # --- Hyperparameters ---
+    features = 1
+    img_dir = "image_sets/Images2"
+    csv_file = "datasets/Images_Smoothness.csv"
+    num_epochs = 10
+    batch_size = 32
+    learning_rate = 1e-3
+    weight_decay = 0.05
+    momentum = 0.9
+    img_sz = 512
+    num_workers = 8
+
+    # --- Loaders ---
+    train_loader, valid_loader, test_loader = make_loaders(
+        csv_file, img_dir, batch_size, img_sz, train_ratio=0.8, valid_ratio=0.1, num_workers=num_workers
+    )
+
+    # --- Data-only timing probe (no model) ---
+    print("Running DataLoader speed test...")
+    torch.cuda.synchronize() if device.type == "cuda" else None
+    t0 = time.perf_counter()
+    for _i, (x, y) in enumerate(train_loader):
+        pass
+    torch.cuda.synchronize() if device.type == "cuda" else None
+    elapsed = time.perf_counter() - t0
+    print(f"Data-only epoch: {elapsed:.2f} s for {len(train_loader)} steps "
+          f"(~{elapsed/len(train_loader):.3f} s/batch)")
+
+###### --- Model ---------------------------------------------------------------------------------------------------------------------
+    model = rn.resnet34(num_classes=features).to(device, memory_format=torch.channels_last)
+
+    # Load ImageNet weights, ignoring head mismatch
+    tv_model = models.resnet34(weights=models.ResNet34_Weights.DEFAULT)
+
+    # filter out the fc layer (classifier head) from the state_dict
+    tv_sd = tv_model.state_dict()
+    compatible = {k: v for k, v in tv_sd.items() if not k.startswith("fc.")}
+
+###### -------------------------------------------------------------------------------------------------------------------------------
+    # load only matching weights
+    missing, unexpected = model.load_state_dict(compatible, strict=False)
+    print("Missing:", missing)        # should be ['fc.weight', 'fc.bias']
+    print("Unexpected:", unexpected)  # usually []
+    
+    # torch.backends.cudnn.benchmark = True
+    # initial_weights = models.ResNet50_Weights.DEFAULT
+    # model = models.resnet50(weights=initial_weights)
+    # model.fc = nn.Linear(2048, features)
+    # model = model.to(device, memory_format=torch.channels_last)
+
+    # 1) Freeze / unfreeze params
+    for p in model.parameters():
+        p.requires_grad = False
+
+    for p in model.layer3.parameters():
+        p.requires_grad = True
+    for p in model.layer4.parameters():
+        p.requires_grad = True
+    for p in model.fc.parameters():
+        p.requires_grad = True
+
+    # 2) Put the model in training mode for fine-tuning
+    model.train()
+
+    # 3) BN mode control:
+    #    - Freeze BN in frozen parts so running stats don't drift
+    #    - Enable BN updates only in the unfrozen stages
+    for m in model.modules():
+        if isinstance(m, nn.BatchNorm2d):
+            m.eval()  # default: freeze all BN
+
+    for m in model.layer3.modules():
+        if isinstance(m, nn.BatchNorm2d):
+            m.train()  # let layer3 BN update
+
+    for m in model.layer4.modules():
+        if isinstance(m, nn.BatchNorm2d):
+            m.train()  # let layer4 BN update
+
+    #---Train ---    
+    train_accuracies, train_losses, valid_losses, epochs = train_model(model, num_epochs, train_loader, valid_loader,
+                                                               criterion=None, optimizer=None, scheduler=None,
+                                                               weight_decay=weight_decay, learning_rate=learning_rate,
+                                                               momentum=momentum, device=device, scaler=None)
+    
+    # --- Save model weights ---
+    torch.save(model.state_dict(), "results/model_weights.pth")
+
+    # --- Test ---
+    test_model(model, test_loader, device)
+    
     # --- Plots ---
     plt.subplot(2,1,1); plt.title("Accuracy & Loss"); plt.plot(epochs, train_accuracies)
     plt.xlabel("Epoch"); plt.ylabel("Train Acc (%)")
     plt.subplot(2,1,2); plt.plot(epochs, train_losses, label="Train")
     plt.plot(epochs, valid_losses, label="Val"); plt.xlabel("Epoch"); plt.ylabel("Loss"); plt.legend()
-    plt.savefig("results\Trial_0.png", dpi=300, bbox_inches="tight"); plt.show(); plt.clf()
+    plt.savefig("results/Trial_0.png", dpi=300, bbox_inches="tight"); plt.show(); plt.clf()
 
 if __name__ == "__main__":
     mp.set_start_method("spawn", force=True)  # Windows-safe
